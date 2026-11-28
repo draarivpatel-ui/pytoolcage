@@ -11,6 +11,30 @@ _OCT = re.compile(r"^0[oO][0-7]+$")
 _LEGACY_OCT = re.compile(r"^0[0-7]+$")
 _BIN = re.compile(r"^0[bB][01]+$")
 
+_IPV6_COMPATIBLE_NETWORK = ipaddress.IPv6Network("::/96")
+_IPV6_TRANSLATED_NETWORK = ipaddress.IPv6Network("0:0:0:0:ffff:0:0:0/96")
+_NAT64_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+_DISCARD_NETWORKS = (
+    ipaddress.IPv6Network("100::/64"),
+    ipaddress.IPv6Network("100:0:0:1::/64"),
+)
+_TEREDO_NETWORK = ipaddress.IPv6Network("2001::/32")
+_6TO4_NETWORK = ipaddress.IPv6Network("2002::/16")
+_BENCHMARK_NETWORK = ipaddress.IPv6Network("2001:2::/48")
+_DOCUMENTATION_NETWORKS = (
+    ipaddress.IPv6Network("2001:db8::/32"),
+    ipaddress.IPv6Network("3fff::/20"),
+)
+_SRV6_NETWORK = ipaddress.IPv6Network("5f00::/16")
+_IETF_PROTOCOL_NETWORK = ipaddress.IPv6Network("2001::/23")
+_AS112_NETWORK = ipaddress.IPv6Network("2620:4f:8000::/48")
+_UNIQUE_LOCAL_NETWORK = ipaddress.IPv6Network("fc00::/7")
+_LINK_LOCAL_NETWORK = ipaddress.IPv6Network("fe80::/10")
+_MULTICAST_NETWORK = ipaddress.IPv6Network("ff00::/8")
+
 
 def _from_int(value: int) -> str:
     return "%d.%d.%d.%d" % ((value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255, value & 255)
@@ -83,14 +107,20 @@ def parse_ipv4(host: str) -> Optional[str]:
     return None
 
 
-def parse_ipv6(host: str) -> Optional[List[int]]:
-    """Parse IPv6 text and return eight sixteen-bit groups."""
+def _parse_ipv6_address(host: str) -> Optional[ipaddress.IPv6Address]:
     if not isinstance(host, str) or not host or len(host) > 128:
         return None
     text = host.split("%", 1)[0]
     try:
-        address = ipaddress.IPv6Address(text)
+        return ipaddress.IPv6Address(text)
     except ValueError:
+        return None
+
+
+def parse_ipv6(host: str) -> Optional[List[int]]:
+    """Parse IPv6 text and return eight sixteen-bit groups."""
+    address = _parse_ipv6_address(host)
+    if address is None:
         return None
     packed = address.packed
     return [(packed[index] << 8) | packed[index + 1] for index in range(0, 16, 2)]
@@ -146,28 +176,44 @@ def classify_ipv4(ip: str) -> str:
 
 
 def classify_ipv6(host: str) -> str:
-    groups = parse_ipv6(host)
-    if groups is None:
+    address = _parse_ipv6_address(host)
+    if address is None:
         return "invalid"
-    if groups[:5] == [0, 0, 0, 0, 0] and groups[5] == 0xFFFF:
-        mapped = _from_int((groups[6] << 16) | groups[7])
-        return classify_ipv4(mapped)
-    if all(group == 0 for group in groups):
+    if address.is_unspecified:
         return "reserved"
-    if groups[:7] == [0] * 7 and groups[7] == 1:
+    if address.is_loopback:
         return "loopback"
-    if groups[0] & 0xFFC0 == 0xFE80:
+    if address.ipv4_mapped is not None:
+        return classify_ipv4(str(address.ipv4_mapped))
+    if address in _IPV6_COMPATIBLE_NETWORK:
+        return "reserved"
+    if (
+        address in _IPV6_TRANSLATED_NETWORK
+        or any(address in network for network in _NAT64_NETWORKS)
+        or address in _TEREDO_NETWORK
+        or address in _6TO4_NETWORK
+    ):
+        return "transition"
+    if address.is_site_local:
+        return "site-local"
+    if address in _LINK_LOCAL_NETWORK:
         return "link-local"
-    if groups[0] & 0xFE00 == 0xFC00:
+    if address in _UNIQUE_LOCAL_NETWORK:
         return "private"
-    if groups[0] & 0xFF00 == 0xFF00:
+    if address in _MULTICAST_NETWORK:
         return "multicast"
-    if groups[0] == 0x2001 and groups[1] == 0x0DB8:
+    if address in _BENCHMARK_NETWORK:
+        return "benchmark"
+    if any(address in network for network in _DOCUMENTATION_NETWORKS):
         return "documentation"
-    if groups[0] == 0x2002:
-        return "transition"
-    if groups[0] & 0xFF00 == 0x2000 and groups[1] == 0 and groups[2] == 0:
-        return "transition"
+    if (
+        any(address in network for network in _DISCARD_NETWORKS)
+        or address in _SRV6_NETWORK
+        or address in _IETF_PROTOCOL_NETWORK
+        or address in _AS112_NETWORK
+        or address.is_reserved
+    ):
+        return "reserved"
     return "public"
 
 

@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, List, Set
 
 from .canonical import analyze_json_graph, measured_json_bytes
+from .unicode_format import is_unicode_format_codepoint
 
 REDACTED_SECRET = "[REDACTED_SECRET]"
 REDACTED_BLOCK = "[REDACTED_PRIVATE_KEY_BLOCK]"
@@ -42,9 +43,9 @@ def _normalize_key(key: str) -> str:
 
 def _hidden_codepoint(cp: int) -> bool:
     return (
-        0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069 or 0x200B <= cp <= 0x200F
-        or 0x2060 <= cp <= 0x2064 or cp in (0x180E, 0x061C, 0xFEFF, 0x00AD)
-        or 0xE0000 <= cp <= 0xE007F or 0x0000 <= cp <= 0x0008 or cp in (0x000B, 0x000C)
+        is_unicode_format_codepoint(cp)
+        or 0xE0000 <= cp <= 0xE007F
+        or 0x0000 <= cp <= 0x0008 or cp in (0x000B, 0x000C)
         or 0x000E <= cp <= 0x001F or 0x007F <= cp <= 0x009F
     )
 
@@ -224,6 +225,20 @@ def sanitize_tool_result(result: Any, options: Dict[str, Any] = None) -> Dict[st
         findings.extend(injection)
         return text, changed, bool(injection)
 
+    def sanitize_key(key: str, path: str):
+        nonlocal removed_hidden
+        text = key
+        changed = False
+        if opts.get("removeHiddenUnicode") is not False:
+            text, removed = _strip_hidden(text)
+            if removed:
+                removed_hidden += removed
+                findings.append({"code": "HIDDEN_UNICODE_REMOVED", "path": path, "message": "hidden or bidirectional control characters removed"})
+                changed = True
+        injection = _instruction_findings(text, path)
+        findings.extend(injection)
+        return text, changed, bool(injection)
+
     def visit(value: Any, path: str):
         nonlocal redacted_secrets
         if _json_supported(value):
@@ -244,27 +259,35 @@ def sanitize_tool_result(result: Any, options: Dict[str, Any] = None) -> Dict[st
         output = {}
         changed = False
         blocked = False
-        for key, child in value.items():
-            child_path = path + "." + key
-            if key.lower() in _DANGEROUS_RESULT_KEYS:
+        for index, (key, child) in enumerate(value.items()):
+            child_path = "%s[key#%d]" % (path, index)
+            clean_key, key_changed, key_injection = sanitize_key(key, child_path)
+            if clean_key.lower() in _DANGEROUS_RESULT_KEYS:
                 findings.append({"code": "UNSAFE_RESULT_KEY", "path": child_path, "message": "result key is unsafe for structured consumers"})
                 blocked = True
                 continue
-            if _normalize_key(key) in sensitive:
-                output[key] = REDACTED_SECRET
+            if clean_key in output:
+                findings.append({"code": "RESULT_KEY_COLLISION", "path": child_path, "message": "sanitized result key collides with another key"})
+                blocked = True
+                continue
+            key_blocked = key_injection and opts.get("blockOnInstruction") is not False
+            if _normalize_key(clean_key) in sensitive:
+                output[clean_key] = REDACTED_SECRET
                 redacted_secrets += 1
                 findings.append({"code": "SECRET_REDACTED", "path": child_path, "message": "sensitive structured field redacted"})
                 changed = True
+                blocked = blocked or key_blocked
                 continue
             new_child, child_changed, child_blocked = visit(child, child_path)
-            output[key] = new_child
-            changed = changed or child_changed
-            blocked = blocked or child_blocked
+            output[clean_key] = new_child
+            changed = changed or key_changed or child_changed
+            blocked = blocked or key_blocked or child_blocked
         return output, changed, blocked
 
     value, changed, blocked = visit(result, "$")
     if blocked:
-        code = "UNSAFE_RESULT_STRUCTURE" if any(item["code"] == "UNSAFE_RESULT_KEY" for item in findings) else "PROMPT_INJECTION_DETECTED"
+        structural = any(item["code"] in ("UNSAFE_RESULT_KEY", "RESULT_KEY_COLLISION") for item in findings)
+        code = "UNSAFE_RESULT_STRUCTURE" if structural else "PROMPT_INJECTION_DETECTED"
         findings.append({"code": code, "path": "$", "message": "tool result blocked before model exposure"})
         return {"action": "blocked", "ok": False, "value": None, "findings": findings, "removedHidden": removed_hidden, "redactedSecrets": redacted_secrets, "bytes": input_bytes}
     output_bytes = measured_json_bytes(value)

@@ -66,8 +66,8 @@ Every enabled tool is declared in policy. Unknown tools are denied by default. A
 ### Dangerous argument guards
 
 - `command`: shell operators, substitution, process substitution, expansion, control characters, unbalanced quoting, dangerous git flags and git SSH command overrides.
-- `path`: parent traversal, encoded traversal, absolute paths, Windows drive paths, UNC paths, home expansion, null bytes and control characters.
-- `url`: unsafe schemes, userinfo, whitespace and backslash ambiguity, non-default ports, local hostnames, direct private or reserved IP literals, IPv4 spelling obfuscation, IPv4-mapped IPv6, host allowlists and host denylists.
+- `path`: parent traversal, bounded fixed-point percent-decoded traversal with strict UTF-8 failure, NFKC-canonicalized Unicode compatibility traversal, ambiguous residual percent escapes, absolute paths, Windows drive paths, UNC paths, home expansion, null bytes, control characters, and decoded Unicode direction overrides or format controls. Explicit `allowUnicodeNormalizationBypass` policy skips Unicode compatibility canonicalization for callers that intentionally accept that risk.
+- `url`: unsafe schemes, userinfo, whitespace and backslash ambiguity, non-default ports, local hostnames, direct private or reserved IP literals, IPv4 spelling obfuscation, IPv4-mapped IPv6, IPv4-compatible or translated IPv6, NAT64, 6to4, Teredo, deprecated IPv6 site-local addresses, host allowlists and host denylists.
 
 ### Capability budgets and audit
 
@@ -75,7 +75,7 @@ Every enabled tool is declared in policy. Unknown tools are denied by default. A
 
 ### Output sanitization
 
-`sanitize_tool_result` removes Trojan Source bidirectional controls, zero-width characters, Unicode Tag characters and unsafe control characters. It detects high-confidence instruction-override, prompt-exfiltration, secret-exfiltration, safety-bypass and tool-hijack markers. It redacts structured sensitive fields and common secret-shaped strings without echoing secrets into findings.
+`sanitize_tool_result` removes Trojan Source bidirectional controls, zero-width characters, Unicode Tag characters, all Unicode format characters and unsafe control characters from string values and object keys, rejecting rewritten keys that collide. It detects high-confidence instruction-override, prompt-exfiltration, secret-exfiltration, safety-bypass and tool-hijack markers in values and keys. It redacts structured sensitive fields and common secret-shaped strings without echoing secrets into findings. Object-member finding paths are positional so unsafe object keys are not echoed.
 
 ## Public API
 

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import re
 import shlex
-from typing import Dict, List, Optional
-from urllib.parse import urlsplit
+import unicodedata
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 from .errors import failure
 from .ip import classify_ip, normalize_ip
+from .unicode_format import is_unicode_format_codepoint
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SHELL_OPERATOR_PATTERNS = [
@@ -30,10 +32,13 @@ _DANGEROUS_GIT_LONG_FLAGS = {
     "--namespace",
     "--super-prefix",
 }
-_LOCAL_HOSTNAMES = {"localhost", "ip6-localhost", "ip6-loopback"}
+_LOCAL_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
 _LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".lan", ".home", ".internal", ".intranet", ".corp")
 _WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
 _CONTROL_PERCENT_RE = re.compile(r"%(?:0[0-9a-f]|1[f]|7[f])", re.IGNORECASE)
+_RESIDUAL_PERCENT_ESCAPE_RE = re.compile(r"%(?:[0-9a-f]{2}|u[0-9a-f]{4})", re.IGNORECASE)
+_PATH_OBFUSCATION_RE = re.compile(r"(?:%u202e|%e0%80%ae)", re.IGNORECASE)
+_MAX_PATH_CANONICALIZATION_ROUNDS = 8
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -88,30 +93,40 @@ def guard_command(value: str, spec: Dict[str, object], path: str = "$") -> List[
     return errors
 
 
-def _percent_decode_repeated(value: str) -> str:
+def _canonicalize_path_text(value: str, normalize_unicode: bool) -> Tuple[str, bool]:
     text = value
-    hex_digits = set("0123456789abcdefABCDEF")
-    for _round in range(4):
-        output = []
-        changed = False
-        index = 0
-        while index < len(text):
-            if text[index] == "%" and index + 2 < len(text) and all(ch in hex_digits for ch in text[index + 1:index + 3]):
-                output.append(chr(int(text[index + 1:index + 3], 16)))
-                index += 3
-                changed = True
-            else:
-                output.append(text[index])
-                index += 1
-        text = "".join(output)
-        if not changed:
-            break
-    return text
+
+    def transform(candidate: str) -> str:
+        decoded = unquote(candidate, encoding="utf-8", errors="strict")
+        if normalize_unicode:
+            return unicodedata.normalize("NFKC", decoded)
+        return decoded
+
+    for _round in range(_MAX_PATH_CANONICALIZATION_ROUNDS):
+        canonical = transform(text)
+        if canonical == text:
+            return text, False
+        text = canonical
+    return text, transform(text) != text
+
+
+def _contains_unicode_format_control(text: str) -> bool:
+    return any(is_unicode_format_codepoint(ord(ch)) for ch in text)
 
 
 def guard_path(value: str, spec: Dict[str, object], path: str = "$") -> List[Dict[str, str]]:
     errors = []
-    decoded = _percent_decode_repeated(value).replace("\\", "/")
+    try:
+        canonical, depth_exceeded = _canonicalize_path_text(value, spec.get("allowUnicodeNormalizationBypass") is not True)
+    except UnicodeError:
+        return [_err("PATH_INVALID_UTF8", "path percent-encoding is not valid UTF-8", path)]
+    if depth_exceeded:
+        errors.append(_err("PATH_ENCODING_DEPTH", "path percent-encoding exceeds the bounded canonicalization depth", path))
+    if _PATH_OBFUSCATION_RE.search(canonical) or _contains_unicode_format_control(canonical):
+        errors.append(_err("PATH_OBFUSCATION", "Unicode direction override, format control or overlong path sequence is not allowed", path))
+    elif _RESIDUAL_PERCENT_ESCAPE_RE.search(canonical):
+        errors.append(_err("PATH_ENCODING_AMBIGUOUS", "ambiguous residual percent encoding is not allowed", path))
+    decoded = canonical.replace("\\", "/")
     if _CONTROL_RE.search(value) or _CONTROL_PERCENT_RE.search(value) or _CONTROL_RE.search(decoded):
         errors.append(_err("CONTROL_CHARACTER", "path contains a control character", path))
     if "\x00" in value:
@@ -128,8 +143,6 @@ def guard_path(value: str, spec: Dict[str, object], path: str = "$") -> List[Dic
         errors.append(_err("PATH_TRAVERSAL", "parent directory traversal is not allowed", path))
     if "..../" in decoded or "....//" in decoded:
         errors.append(_err("PATH_TRAVERSAL", "ambiguous parent traversal sequence is not allowed", path))
-    if spec.get("allowUnicodeNormalizationBypass") is not True and re.search(r"(?:%u202e|%e0%80%ae)", value, re.IGNORECASE):
-        errors.append(_err("PATH_OBFUSCATION", "encoded direction override or overlong path sequence is not allowed", path))
     return errors
 
 
